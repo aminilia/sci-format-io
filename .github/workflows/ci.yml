@@ -1,0 +1,57 @@
+name: Build, Validate, and Benchmark
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install compilers, NetCDF, GRIB2 codecs, ecCodes, and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ gfortran cmake pkg-config libnetcdf-dev libnetcdff-dev \
+            zlib1g-dev libaec-dev libpng-dev libopenjp2-7-dev libeccodes-tools libeccodes-dev python3-pip
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "zarr>=3.0" netCDF4 numpy eccodes
+
+      - name: Configure and build C++ and Fortran converters
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Generate test NetCDF-4 file
+        run: |
+          python3 tests/generate_test_nc.py test_input.nc
+
+      - name: Run Zarr v3 and multi-codec GRIB2 unit conversions
+        run: |
+          ./build/cpp/netcdf2zarr_cpp test_input.nc out_cpp.zarr --chunk-size 4
+          ./build/cpp/netcdf2zarr_cpp test_input.nc out_cpp_gzip.zarr --chunk-size 4 --gzip 5
+          ./build/fortran/netcdf2zarr_f90 test_input.nc out_fortran.zarr --chunk-size 4
+          ./build/cpp/netcdf2grib2_cpp test_input.nc out_cpp_simple.grib2 --bits 16 --packing simple
+          ./build/fortran/netcdf2grib2_f90 test_input.nc out_f90_simple.grib2 --bits 16 --packing simple
+          ./build/cpp/netcdf2grib2_cpp test_input.nc out_cpp_ccsds.grib2 --bits 16 --packing ccsds
+          ./build/fortran/netcdf2grib2_f90 test_input.nc out_f90_ccsds.grib2 --bits 16 --packing ccsds
+          ./build/cpp/netcdf2grib2_cpp test_input.nc out_cpp_png.grib2 --bits 16 --packing png
+          ./build/cpp/netcdf2grib2_cpp test_input.nc out_cpp_j2k.grib2 --bits 16 --packing jpeg2000
+
+      - name: Verify Zarr v3 outputs with zarr-python 3.x
+        run: |
+          python3 tests/verify_zarr.py test_input.nc out_cpp.zarr out_cpp_gzip.zarr out_fortran.zarr
+
+      - name: Verify all GRIB2 codecs with ECMWF ecCodes and SHA-256 parity
+        run: |
+          python3 tests/verify_grib2.py test_input.nc out_cpp_simple.grib2 out_f90_simple.grib2 --check-parity
+          python3 tests/verify_grib2.py test_input.nc out_cpp_ccsds.grib2 out_f90_ccsds.grib2 --check-parity
+          python3 tests/verify_grib2.py test_input.nc out_cpp_png.grib2 out_cpp_j2k.grib2
+
+      - name: Run full read/write/storage efficiency benchmark
+        run: |
+          python3 benchmarks/run_benchmark.py --build-dir build --work-dir bench_work --nt 12 --nlat 91 --nlon 180 --chunk-size 32
